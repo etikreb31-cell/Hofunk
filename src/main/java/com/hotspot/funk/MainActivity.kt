@@ -4,16 +4,14 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.Context
+import android.app.NotificationManager
+import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioManager
-import android.media.AudioRecord
-import android.media.AudioTrack
-import android.media.MediaRecorder
-import android.net.wifi.WifiManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.text.InputFilter
 import android.text.InputType
 import android.view.View
@@ -25,45 +23,20 @@ import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.NetworkInterface
-import java.net.SocketTimeoutException
-import java.util.concurrent.ConcurrentHashMap
-import kotlin.concurrent.thread
 
-/*
- * HotspotFunk – Chat & Anrufe im selben Hotspot/WLAN, ohne Internet.
- * Steuerung per UDP-Port 47800, Format: TYP|CODE|TEXT
- *   HELLO / HI                    -> Geräte finden sich
- *   MSG                           -> Textnachricht
- *   CALL / ACCEPT / DECLINE / END -> Anruf
- * Sprache: 16-kHz-PCM per UDP-Port 47801.
- */
+/* Oberfläche. Die eigentliche Arbeit macht der FunkService im Hintergrund. */
 class MainActivity : Activity() {
 
     companion object {
-        const val CTRL_PORT = 47800
-        const val AUDIO_PORT = 47801
-        const val RATE = 16000
+        var visible: MainActivity? = null
         val MATCH = LinearLayout.LayoutParams.MATCH_PARENT
         val WRAP = LinearLayout.LayoutParams.WRAP_CONTENT
     }
 
-    @Volatile private var myCode = ""
-    @Volatile private var running = true
-    @Volatile private var inCall = false
-    @Volatile private var callId = 0
-    @Volatile private var ctrlSocket: DatagramSocket? = null
-
-    private val peers = ConcurrentHashMap<String, Pair<InetAddress, Long>>()
-    private val chats = HashMap<String, StringBuilder>()
-    private var selected: String? = null
-    private var callPeer: String? = null
+    var selected: String? = null
+    private var pending: Intent? = null
     private var callDialog: AlertDialog? = null
-    private var multicastLock: WifiManager.MulticastLock? = null
+    private val svc get() = FunkService.instance
 
     private lateinit var header: TextView
     private lateinit var peerAdapter: ArrayAdapter<String>
@@ -74,28 +47,67 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val prefs = getSharedPreferences("funk", Context.MODE_PRIVATE)
-        myCode = prefs.getString("code", null)
-            ?: (1000..9999).random().toString().also { prefs.edit().putString("code", it).apply() }
         buildUi()
-        if (!hasMic()) requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+        pending = intent
+        checkLockScreen(intent)
+        askPermissions()
+    }
 
-        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        multicastLock = wifi.createMulticastLock("funk").apply { setReferenceCounted(false); acquire() }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        pending = intent
+        checkLockScreen(intent)
+    }
 
-        thread {
-            try {
-                ctrlSocket = DatagramSocket(null).apply {
-                    reuseAddress = true
-                    broadcast = true
-                    bind(InetSocketAddress(CTRL_PORT))
-                }
-            } catch (e: Exception) {
-                runOnUiThread { toast("Netzwerkfehler: ${e.message}") }
-                return@thread
-            }
-            thread { helloLoop() }
-            receiveLoop()
+    override fun onResume() {
+        super.onResume()
+        visible = this
+        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(FunkService.ID_MSG)
+        if (svc == null) startFunk() else onServiceReady()
+    }
+
+    override fun onPause() {
+        if (visible === this) visible = null
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        callDialog?.dismiss()
+        if (visible === this) visible = null
+        super.onDestroy()
+    }
+
+    private fun startFunk() {
+        val i = Intent(this, FunkService::class.java)
+        try {
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+        } catch (e: Exception) {
+            toast("Dienst konnte nicht starten: ${e.message}")
+        }
+    }
+
+    /* Wird aufgerufen, sobald der Hintergrunddienst bereit ist. */
+    fun onServiceReady() {
+        val s = svc ?: return
+        val i = pending
+        pending = null
+        if (i != null) {
+            i.getStringExtra("peer")?.let { selected = it }
+            if (i.action == FunkService.ACT_ACCEPT) s.acceptCall()
+        }
+        refresh()
+    }
+
+    private fun checkLockScreen(i: Intent?) {
+        val a = i?.action
+        if (a == FunkService.ACT_INCOMING || a == FunkService.ACT_ACCEPT) showOverLockScreen(true)
+    }
+
+    private fun showOverLockScreen(on: Boolean) {
+        if (Build.VERSION.SDK_INT >= 27) {
+            setShowWhenLocked(on)
+            setTurnScreenOn(on)
         }
     }
 
@@ -122,7 +134,6 @@ class MainActivity : Activity() {
         chatView = TextView(this).apply {
             textSize = 16f
             setTextIsSelectable(true)
-            text = "Tippe oben auf einen Code, um zu schreiben oder anzurufen."
         }
         chatScroll = ScrollView(this).apply { addView(chatView) }
         root.addView(chatScroll, LinearLayout.LayoutParams(MATCH, 0, 2f))
@@ -137,55 +148,40 @@ class MainActivity : Activity() {
         root.addView(callBtn, LinearLayout.LayoutParams(MATCH, WRAP))
 
         setContentView(root)
-        updateHeader()
     }
 
-    private fun updateHeader() {
-        header.text = "Dein Code: $myCode" + (selected?.let { "   →   $it" } ?: "")
-    }
-
-    private fun editCode() {
-        val et = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            filters = arrayOf(InputFilter.LengthFilter(4))
-            setText(myCode)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Dein Code (max. 4 Ziffern)")
-            .setView(et)
-            .setPositiveButton("Speichern") { _, _ -> setCode(et.text.toString().trim()) }
-            .setNeutralButton("Zufällig") { _, _ -> setCode((1000..9999).random().toString()) }
-            .setNegativeButton("Abbrechen", null)
-            .show()
-    }
-
-    private fun setCode(c: String) {
-        if (c.isEmpty()) return
-        myCode = c
-        getSharedPreferences("funk", Context.MODE_PRIVATE).edit().putString("code", c).apply()
-        updateHeader()
-    }
-
-    private fun refreshPeers() {
+    fun refresh() {
+        val s = svc ?: return
+        header.text = "Dein Code: ${s.myCode}" + (selected?.let { "   →   $it" } ?: "")
         peerAdapter.clear()
-        peerAdapter.addAll(peers.keys.sorted())
+        peerAdapter.addAll(s.peers.keys.sorted())
+        val sel = selected
+        chatView.text = if (sel == null) "Tippe oben auf einen Code, um zu schreiben oder anzurufen."
+        else s.chats[sel]?.toString() ?: ""
+        scrollDown()
+        callBtn.text = when (s.callState) {
+            "outgoing" -> "Auflegen (rufe ${s.callPeer} an …)"
+            "active" -> "Auflegen (${s.callPeer})"
+            "incoming" -> "Anruf von ${s.callPeer} – antippen"
+            else -> "Anrufen"
+        }
+        if (s.callState == "incoming") {
+            s.callPeer?.let { showIncoming(it) }
+        } else {
+            callDialog?.dismiss()
+            callDialog = null
+            if (s.callState == "idle") showOverLockScreen(false)
+        }
+    }
+
+    fun onMessage(from: String) {
+        if (selected == null) selected = from
+        else if (selected != from) toast("Neue Nachricht von $from")
     }
 
     private fun select(code: String) {
         selected = code
-        updateHeader()
-        chatView.text = chats[code]?.toString() ?: ""
-        scrollDown()
-    }
-
-    private fun addChat(code: String, line: String) {
-        val sb = chats.getOrPut(code) { StringBuilder() }
-        sb.append(line).append('\n')
-        when (selected) {
-            null -> select(code)
-            code -> { chatView.text = sb.toString(); scrollDown() }
-            else -> toast("Neue Nachricht von $code")
-        }
+        refresh()
     }
 
     private fun scrollDown() = chatScroll.post { chatScroll.fullScroll(View.FOCUS_DOWN) }
@@ -195,239 +191,91 @@ class MainActivity : Activity() {
     private fun hasMic() =
         checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    // ---------- Netzwerk ----------
-
-    private fun send(msg: String, ip: InetAddress) {
-        thread {
-            try {
-                val d = msg.toByteArray(Charsets.UTF_8)
-                ctrlSocket?.send(DatagramPacket(d, d.size, ip, CTRL_PORT))
-            } catch (_: Exception) {
-            }
+    private fun editCode() {
+        val et = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(InputFilter.LengthFilter(4))
+            setText(svc?.myCode ?: "")
         }
-    }
-
-    private fun broadcastAddresses(): Set<InetAddress> {
-        val set = HashSet<InetAddress>()
-        try { set.add(InetAddress.getByName("255.255.255.255")) } catch (_: Exception) {}
-        try {
-            for (ni in NetworkInterface.getNetworkInterfaces().toList()) {
-                if (!ni.isUp || ni.isLoopback) continue
-                for (ia in ni.interfaceAddresses) ia.broadcast?.let { set.add(it) }
-            }
-        } catch (_: Exception) {
-        }
-        return set
-    }
-
-    private fun helloLoop() {
-        while (running) {
-            val d = "HELLO|$myCode".toByteArray(Charsets.UTF_8)
-            for (addr in broadcastAddresses()) {
-                try { ctrlSocket?.send(DatagramPacket(d, d.size, addr, CTRL_PORT)) } catch (_: Exception) {}
-            }
-            val now = System.currentTimeMillis()
-            if (peers.entries.removeIf { now - it.value.second > 8000 }) runOnUiThread { refreshPeers() }
-            try { Thread.sleep(2000) } catch (_: InterruptedException) {}
-        }
-    }
-
-    private fun receiveLoop() {
-        val s = ctrlSocket ?: return
-        val buf = ByteArray(8192)
-        while (running) {
-            try {
-                val p = DatagramPacket(buf, buf.size)
-                s.receive(p)
-                val parts = String(p.data, 0, p.length, Charsets.UTF_8).split("|", limit = 3)
-                if (parts.size < 2) continue
-                val type = parts[0]
-                val from = parts[1]
-                val body = parts.getOrElse(2) { "" }
-                if (from == myCode) continue
-                val isNew = peers.put(from, p.address to System.currentTimeMillis()) == null
-                if (type == "HELLO") {
-                    val r = "HI|$myCode".toByteArray(Charsets.UTF_8)
-                    s.send(DatagramPacket(r, r.size, p.address, CTRL_PORT))
-                }
-                runOnUiThread {
-                    if (isNew) refreshPeers()
-                    when (type) {
-                        "MSG" -> addChat(from, "$from: $body")
-                        "CALL" -> incomingCall(from)
-                        "ACCEPT" -> if (callPeer == from) startAudio(from)
-                        "DECLINE" -> if (callPeer == from) { stopAudio(); toast("$from hat abgelehnt") }
-                        "END" -> if (callPeer == from) { stopAudio(); toast("$from hat aufgelegt") }
-                    }
-                }
-            } catch (_: Exception) {
-                if (!running) return
-            }
-        }
+        AlertDialog.Builder(this)
+            .setTitle("Dein Code (max. 4 Ziffern)")
+            .setView(et)
+            .setPositiveButton("Speichern") { _, _ -> svc?.setCode(et.text.toString().trim()) }
+            .setNeutralButton("Zufällig") { _, _ -> svc?.setCode((1000..9999).random().toString()) }
+            .setNegativeButton("Abbrechen", null)
+            .show()
     }
 
     private fun sendMsg() {
+        val s = svc ?: return
         val to = selected ?: return toast("Erst oben einen Code antippen")
-        val ip = peers[to]?.first ?: return toast("$to ist gerade nicht erreichbar")
         val text = input.text.toString().trim()
         if (text.isEmpty()) return
-        send("MSG|$myCode|$text", ip)
-        addChat(to, "Ich: $text")
-        input.setText("")
+        if (s.sendMessage(to, text)) input.setText("") else toast("$to ist gerade nicht erreichbar")
     }
-
-    // ---------- Anrufe ----------
 
     private fun callClicked() {
-        val active = callPeer
-        if (active != null) {
-            peers[active]?.let { send("END|$myCode", it.first) }
-            stopAudio()
-            return
+        val s = svc ?: return
+        when (s.callState) {
+            "idle" -> {
+                val to = selected ?: return toast("Erst oben einen Code antippen")
+                if (!hasMic()) {
+                    askPermissions()
+                    return
+                }
+                s.startCall(to)
+            }
+            "incoming" -> s.callPeer?.let { showIncoming(it) }
+            else -> s.hangUp()
         }
-        val to = selected ?: return toast("Erst oben einen Code antippen")
-        val ip = peers[to]?.first ?: return toast("$to ist gerade nicht erreichbar")
-        if (!hasMic()) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-            return
-        }
-        callPeer = to
-        callBtn.text = "Auflegen (rufe $to an …)"
-        send("CALL|$myCode", ip)
     }
 
-    private fun incomingCall(from: String) {
-        if (callPeer == from) return
-        if (callPeer != null) {
-            peers[from]?.let { send("DECLINE|$myCode", it.first) }
-            return
-        }
-        callPeer = from
-        callBtn.text = "Auflegen"
+    private fun showIncoming(from: String) {
+        if (callDialog != null) return
         callDialog = AlertDialog.Builder(this)
             .setTitle("Anruf von $from")
             .setCancelable(false)
             .setPositiveButton("Annehmen") { _, _ ->
                 callDialog = null
-                peers[from]?.let { send("ACCEPT|$myCode", it.first) }
-                startAudio(from)
+                svc?.acceptCall()
             }
             .setNegativeButton("Ablehnen") { _, _ ->
                 callDialog = null
-                peers[from]?.let { send("DECLINE|$myCode", it.first) }
-                stopAudio()
+                svc?.declineCall()
             }
             .show()
     }
 
-    @SuppressLint("MissingPermission")
-    private fun startAudio(peer: String) {
-        if (inCall) return
-        val ip = peers[peer]?.first
-        if (ip == null || !hasMic()) {
-            toast("Anruf nicht möglich (Mikrofon-Erlaubnis?)")
-            ip?.let { send("END|$myCode", it) }
-            stopAudio()
-            return
-        }
-        inCall = true
-        callPeer = peer
-        val id = callId
-        callBtn.text = "Auflegen ($peer)"
-        (getSystemService(Context.AUDIO_SERVICE) as AudioManager).mode = AudioManager.MODE_IN_COMMUNICATION
+    // ---------- Erlaubnisse ----------
 
-        // Mikrofon -> Netzwerk
-        thread {
-            var rec: AudioRecord? = null
-            var out: DatagramSocket? = null
+    private fun askPermissions() {
+        val need = ArrayList<String>()
+        if (!hasMic()) need.add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) need.add(Manifest.permission.POST_NOTIFICATIONS)
+        if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), 1) else askBattery()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        askBattery()
+    }
+
+    /* Fragt einmalig, ob Android die App im Hintergrund in Ruhe lassen soll. */
+    @SuppressLint("BatteryLife")
+    private fun askBattery() {
+        val prefs = getSharedPreferences("funk", MODE_PRIVATE)
+        if (prefs.getBoolean("askedBattery", false)) return
+        prefs.edit().putBoolean("askedBattery", true).apply()
+        val pm = getSystemService(PowerManager::class.java)
+        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
             try {
-                val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                val r = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION, RATE,
-                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 3200) * 2
+                startActivity(
+                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
                 )
-                rec = r
-                val o = DatagramSocket()
-                out = o
-                r.startRecording()
-                val buf = ByteArray(640) // 20 ms
-                while (inCall && id == callId) {
-                    val n = r.read(buf, 0, buf.size)
-                    if (n > 0) o.send(DatagramPacket(buf, n, ip, AUDIO_PORT))
-                }
             } catch (_: Exception) {
-            } finally {
-                try { rec?.stop() } catch (_: Exception) {}
-                rec?.release()
-                out?.close()
             }
         }
-
-        // Netzwerk -> Lautsprecher
-        thread {
-            var track: AudioTrack? = null
-            var sock: DatagramSocket? = null
-            try {
-                val min = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                val t = AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setSampleRate(RATE)
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(maxOf(min, 3200) * 2)
-                    .build()
-                track = t
-                val s = DatagramSocket(null)
-                sock = s
-                s.reuseAddress = true
-                s.soTimeout = 300
-                s.bind(InetSocketAddress(AUDIO_PORT))
-                t.play()
-                val buf = ByteArray(4096)
-                while (inCall && id == callId) {
-                    try {
-                        val p = DatagramPacket(buf, buf.size)
-                        s.receive(p)
-                        t.write(p.data, 0, p.length)
-                    } catch (_: SocketTimeoutException) {
-                    }
-                }
-            } catch (_: Exception) {
-            } finally {
-                try { track?.stop() } catch (_: Exception) {}
-                track?.release()
-                sock?.close()
-            }
-        }
-    }
-
-    private fun stopAudio() {
-        inCall = false
-        callId++
-        callPeer = null
-        callDialog?.dismiss()
-        callDialog = null
-        callBtn.text = "Anrufen"
-        (getSystemService(Context.AUDIO_SERVICE) as AudioManager).mode = AudioManager.MODE_NORMAL
-    }
-
-    override fun onDestroy() {
-        callPeer?.let { c -> peers[c]?.let { send("END|$myCode", it.first) } }
-        running = false
-        inCall = false
-        callId++
-        val s = ctrlSocket
-        thread { try { Thread.sleep(300) } catch (_: Exception) {}; s?.close() }
-        multicastLock?.release()
-        super.onDestroy()
     }
 }
