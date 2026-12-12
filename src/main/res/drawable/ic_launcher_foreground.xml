@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Punkt in der Mitte -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,54 m-6.5,0 a6.5,6.5 0 1 1 13,0 a6.5,6.5 0 1 1 -13,0" />
+
+    <!-- innere Funkwellen -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round"
+        android:pathData="M63.9,44.1 A14,14 0 0 1 63.9,63.9 M44.1,63.9 A14,14 0 0 1 44.1,44.1" />
+
+    <!-- mittlere Funkwellen -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.8"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round"
+        android:pathData="M69.56,38.44 A22,22 0 0 1 69.56,69.56 M38.44,69.56 A22,22 0 0 1 38.44,38.44" />
+
+    <!-- äußere Funkwellen -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.55"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round"
+        android:pathData="M75.21,32.79 A30,30 0 0 1 75.21,75.21 M32.79,75.21 A30,30 0 0 1 32.79,32.79" />
+</vector>
